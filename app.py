@@ -8,7 +8,13 @@ from bs4 import BeautifulSoup
 
 UA = {"User-Agent": "Mozilla/5.0 (compatible; PaperExtractor/1.0; mailto:tuo@email.it)"}
 DOI_RE = re.compile(r"10\.\d{4,9}/[^\s\"<>?#]+", re.I)
-ARXIV_RE = re.compile(r"arxiv\.org/(?:abs|pdf)/([\w.\-/]+?)(?:v\d+)?(?:\.pdf)?/?$", re.I)
+ARXIV_URL_RE = re.compile(r"arxiv\.org/(?:abs|pdf|html)/([^\s?#]+)", re.I)
+ARXIV_ID_RE = re.compile(r"^(?:arxiv:)?\s*(\d{4}\.\d{4,5}|[a-z\-]+(?:\.[A-Z]{2})?/\d{7})(?:v\d+)?$", re.I)
+
+
+def norm_arxiv(x):
+    x = re.sub(r"\.pdf$", "", x.strip("/"), flags=re.I)
+    return re.sub(r"v\d+$", "", x)
 
 
 def get(url, **kw):
@@ -21,9 +27,12 @@ def clean(t):
 
 def parse_input(s):
     s = s.strip()
-    m = ARXIV_RE.search(s)
+    m = ARXIV_URL_RE.search(s)
     if m:
-        return "arxiv", m.group(1)
+        return "arxiv", norm_arxiv(m.group(1))
+    m = ARXIV_ID_RE.match(s)
+    if m:
+        return "arxiv", norm_arxiv(m.group(1))
     m = DOI_RE.search(s)
     if m:
         doi = m.group(0).rstrip(".,;)")
@@ -152,7 +161,7 @@ def figs_from_pdf(pdf_url, min_side=150, max_figs=40):
 
 
 def extract_arxiv(aid):
-    out = dict(title="", authors=[], abstract="", figures=[], source="arXiv")
+    out = dict(title="", authors=[], abstract="", figures=[], source="arXiv", log=[])
     try:
         r = get("http://export.arxiv.org/api/query", params={"id_list": aid})
         e = BeautifulSoup(r.content, "xml").find("entry")
@@ -168,17 +177,21 @@ def extract_arxiv(aid):
                        ("ar5iv.org", f"https://ar5iv.org/html/{aid}")]:
         try:
             h = get(url, allow_redirects=True)
+            out["log"].append(f"{label}: HTTP {h.status_code} ({h.url})")
             if h.status_code != 200:
                 continue
             base = h.url if h.url.endswith("/") else h.url + "/"  # fix: path relativi (x1.png)
             figs = figs_from_html(BeautifulSoup(h.text, "html.parser"), base)
+            out["log"].append(f"   -> {len(figs)} figure trovate nell'HTML")
             if figs:
                 out["figures"], out["source"] = figs, f"arXiv API + {label}"
                 return out
-        except Exception:
+        except Exception as ex:
+            out["log"].append(f"{label}: errore {type(ex).__name__}: {ex}")
             continue
     # 4) PDF
     figs = figs_from_pdf(f"https://arxiv.org/pdf/{aid}")
+    out["log"].append(f"PDF: {len(figs)} immagini raster trovate")
     if figs:
         out["figures"], out["source"] = figs, "arXiv API + immagini dal PDF"
     return out
@@ -214,12 +227,11 @@ def extract_doi_or_url(kind, val):
     except Exception as ex:
         src.append(f"(pagina editore non raggiungibile: {type(ex).__name__})")
     if not doi and not meta.get("title"):
-        return meta | dict(figures=figures, source=", ".join(src))
+        return meta | dict(figures=figures, source=", ".join(src), log=src)
     return dict(title=meta.get("title", ""), authors=meta.get("authors", []),
-                abstract=meta.get("abstract", ""), figures=figures, source=", ".join(src))
+                abstract=meta.get("abstract", ""), figures=figures, source=", ".join(src), log=src)
 
 
-@st.cache_data(show_spinner=False)
 def run(query):
     kind, val = parse_input(query)
     if kind == "arxiv":
@@ -248,8 +260,14 @@ st.caption("Inserisci un DOI o l'indirizzo web di un articolo: estraggo titolo, 
 q = st.text_input("DOI o URL", placeholder="10.1038/s41586-020-2649-2   oppure   https://arxiv.org/abs/1706.03762")
 
 if q:
-    with st.spinner("Estraggo i dati..."):
-        d = run(q)
+    cache = st.session_state.setdefault("res", {})
+    if q in cache:
+        d = cache[q]
+    else:
+        with st.spinner("Estraggo i dati..."):
+            d = run(q)
+        if d and d["figures"]:
+            cache[q] = d
     if not d:
         st.error("Non riconosco né un DOI né un URL.")
         st.stop()
@@ -259,6 +277,10 @@ if q:
     st.markdown("**Abstract**")
     st.write(d["abstract"] or "_non trovato_")
     st.caption(f"Fonti usate: {d.get('source') or 'nessuna'}")
+    with st.expander("🔍 Diagnostica", expanded=not d["figures"]):
+        st.write(f"Input interpretato come: **{parse_input(q)[0]}** → `{parse_input(q)[1]}`")
+        for line in d.get("log", []):
+            st.text(line)
 
     figs = d["figures"][:60]
     st.markdown(f"### Figure ({len(figs)})")
