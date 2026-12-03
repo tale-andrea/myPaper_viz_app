@@ -122,20 +122,65 @@ def figs_from_europepmc(pmcid):
 
 
 # ---------- pipeline ----------
-def extract_arxiv(aid):
-    out = dict(title="", authors=[], abstract="", figures=[], source="arXiv + ar5iv")
-    r = get("http://export.arxiv.org/api/query", params={"id_list": aid})
-    e = BeautifulSoup(r.content, "xml").find("entry")
-    if e:
-        out["title"] = clean(e.find("title").get_text())
-        out["abstract"] = clean(e.find("summary").get_text())
-        out["authors"] = [clean(a.find("name").get_text()) for a in e.find_all("author")]
+def figs_from_pdf(pdf_url, min_side=150, max_figs=40):
+    """Ultimo ripiego: estrae le immagini raster incorporate nel PDF."""
     try:
-        h = get(f"https://ar5iv.labs.arxiv.org/html/{aid}")
-        if h.status_code == 200:
-            out["figures"] = figs_from_html(BeautifulSoup(h.text, "html.parser"), h.url)
+        import fitz  # PyMuPDF
+        r = get(pdf_url)
+        if r.status_code != 200:
+            return []
+        doc = fitz.open(stream=r.content, filetype="pdf")
+        figs, seen = [], set()
+        for pno, page in enumerate(doc, 1):
+            for img in page.get_images(full=True):
+                xref = img[0]
+                if xref in seen:
+                    continue
+                seen.add(xref)
+                pix = fitz.Pixmap(doc, xref)
+                if pix.width < min_side or pix.height < min_side:
+                    continue
+                if pix.n - pix.alpha >= 4:  # CMYK -> RGB
+                    pix = fitz.Pixmap(fitz.csRGB, pix)
+                figs.append(dict(url=f"{pdf_url}#page={pno}", data=pix.tobytes("png"),
+                                 caption=f"Immagine estratta dal PDF, pagina {pno}"))
+                if len(figs) >= max_figs:
+                    return figs
+        return figs
+    except Exception:
+        return []
+
+
+def extract_arxiv(aid):
+    out = dict(title="", authors=[], abstract="", figures=[], source="arXiv")
+    try:
+        r = get("http://export.arxiv.org/api/query", params={"id_list": aid})
+        e = BeautifulSoup(r.content, "xml").find("entry")
+        if e:
+            out["title"] = clean(e.find("title").get_text())
+            out["abstract"] = clean(e.find("summary").get_text())
+            out["authors"] = [clean(a.find("name").get_text()) for a in e.find_all("author")]
     except Exception:
         pass
+    # 1) HTML nativo di arXiv, 2) ar5iv, 3) ar5iv.org
+    for label, url in [("arXiv HTML", f"https://arxiv.org/html/{aid}"),
+                       ("ar5iv", f"https://ar5iv.labs.arxiv.org/html/{aid}"),
+                       ("ar5iv.org", f"https://ar5iv.org/html/{aid}")]:
+        try:
+            h = get(url, allow_redirects=True)
+            if h.status_code != 200:
+                continue
+            base = h.url if h.url.endswith("/") else h.url + "/"  # fix: path relativi (x1.png)
+            figs = figs_from_html(BeautifulSoup(h.text, "html.parser"), base)
+            if figs:
+                out["figures"], out["source"] = figs, f"arXiv API + {label}"
+                return out
+        except Exception:
+            continue
+    # 4) PDF
+    figs = figs_from_pdf(f"https://arxiv.org/pdf/{aid}")
+    if figs:
+        out["figures"], out["source"] = figs, "arXiv API + immagini dal PDF"
     return out
 
 
@@ -224,7 +269,7 @@ if q:
         zbuf, cols = io.BytesIO(), st.columns(3)
         with zipfile.ZipFile(zbuf, "w") as z:
             for i, f in enumerate(figs, 1):
-                data = download(f["url"])
+                data = f.get("data") or download(f["url"])
                 with cols[(i - 1) % 3]:
                     if data:
                         st.image(data, use_container_width=True)
